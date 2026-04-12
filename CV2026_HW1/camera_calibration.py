@@ -1,3 +1,4 @@
+import os
 import numpy as np
 import cv2
 import glob
@@ -55,23 +56,110 @@ img_size = img[0].shape
 # You need to comment these functions and write your calibration function from scratch.
 # Notice that rvecs is rotation vector, not the rotation matrix, and tvecs is translation vector.
 # In practice, you'll derive extrinsics matrixes directly. The shape must be [pts_num,3,4], and use them to plot.
-ret, mtx, dist, rvecs, tvecs = cv2.calibrateCamera(objpoints, imgpoints, img_size,None,None)
-Vr = np.array(rvecs)
-Tr = np.array(tvecs)
-extrinsics = np.concatenate((Vr, Tr), axis=1).reshape(-1,6)
+# ret, mtx, dist, rvecs, tvecs = cv2.calibrateCamera(objpoints, imgpoints, img_size,None,None)
+# Vr = np.array(rvecs)
+# Tr = np.array(tvecs)
+# extrinsics = np.concatenate((Vr, Tr), axis=1).reshape(-1,6)
 """
 Write your code here
+"""
+H_list = []
+for i in range(len(objpoints)):
+    # ignore the z-axis (2D calibration)
+    pts_obj = objpoints[i][:, :2]
+    pts_img = imgpoints[i].reshape(-1, 2)
+    # calculate Homography matrix
+    H, _ = cv2.findHomography(pts_obj, pts_img)
+    H_list.append(H)
 
+# ==========================================
+# Step 2: use Hi to build V matrix, solve b and then get B, finally use Cholesky to get K
+# ==========================================
+def v_pq(p, q, H):
+    return np.array([
+        H[0, p]*H[0, q],
+        H[0, p]*H[1, q] + H[1, p]*H[0, q],
+        H[1, p]*H[1, q],
+        H[2, p]*H[0, q] + H[0, p]*H[2, q],
+        H[2, p]*H[1, q] + H[1, p]*H[2, q],
+        H[2, p]*H[2, q]
+    ])
 
+V = []
+for H in H_list:
+    # use 2 constraints (orthogonal, ||r1|| = ||r2|| = 1) from each image to build V matrix
+    v12 = v_pq(0, 1, H)
+    v11 = v_pq(0, 0, H)
+    v22 = v_pq(1, 1, H)
+    V.append(v12)
+    V.append(v11 - v22)
+V = np.array(V)
 
+# Solve argmin(b) for Vb = 0 with SVD
+U, S, Vt = np.linalg.svd(V)
+b = Vt[-1]
 
+# if b satisfies Vb = 0, then -b also satisfies V(-b) = 0
+# ensure K[0,0]((sx/f)^2) > 0 to avoid ambiguity
+if b[0] < 0:
+    b = -b
+
+# rebuild symmetric matrix B
+B = np.array([
+    [b[0], b[1], b[3]],
+    [b[1], b[2], b[4]],
+    [b[3], b[4], b[5]]
+])
+
+# 使用 Cholesky 分解找出 K
+# 數學關係為: B = K^{-T} * K^{-1}
+# Cholesky 分解會得到下三角矩陣 L 使得 B = L * L^T
+# 因此 L = K^{-T} => K = (L^T)^{-1}
+L = np.linalg.cholesky(B)
+K = np.linalg.inv(L.T)
+
+# normalize K to ensure K[2,2] = 1
+K = K / K[2, 2]
+mtx = K
+
+# ==========================================
+# Step 3: get Extrinsics [R|t] from K and Hi
+# ==========================================
+extrinsics_list = []
+K_inv = np.linalg.inv(K)
+
+for H in H_list:
+    h0 = H[:, 0]
+    h1 = H[:, 1]
+    h2 = H[:, 2]
+    
+    # scale factor lambda (||r1|| = ||r2|| = ||r3|| = 1)
+    lam = 1.0 / np.linalg.norm(K_inv @ h0)
+    
+    # get r1, r2, r3, t
+    r0 = lam * (K_inv @ h0)
+    r1 = lam * (K_inv @ h1)
+    # r1 x r2 = r3
+    r2 = np.cross(r0, r1)
+    t  = lam * (K_inv @ h2)
+    
+    R = np.column_stack((r0, r1, r2))
+    
+    # Get Extrinsics [R|t]
+    ext = np.column_stack((R, t))
+    extrinsics_list.append(ext)
+extrinsics = np.array(extrinsics_list)
+
+"""
 """
 # show the camera extrinsics
 print('Show the camera extrinsics')
 # plot setting
 # You can modify it for better visualization
-fig = plt.figure(figsize=(10, 10))
-ax = fig.gca(projection='3d')
+# fig = plt.figure(figsize=(10, 10))
+# ax = fig.gca(projection='3d')
+fig, ax = plt.subplots(subplot_kw={'projection': '3d'}, figsize=(10, 10))
+
 # camera setting
 camera_matrix = mtx
 cam_width = 0.064/0.1
@@ -107,6 +195,13 @@ ax.set_xlabel('x')
 ax.set_ylabel('z')
 ax.set_zlabel('-y')
 ax.set_title('Extrinsic Parameters Visualization')
+# =====Save Extrinsics Plot=====
+extrinsics_plot_path = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), 'extrinsics_visualization.png'
+)
+fig.savefig(extrinsics_plot_path, dpi=150, bbox_inches='tight')
+print('Saved extrinsics plot to', extrinsics_plot_path)
+#==========================================
 plt.show()
 
 #animation for rotating plot
