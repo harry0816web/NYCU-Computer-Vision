@@ -233,8 +233,7 @@ def essential_from_fundamental(F, K1, K2):
     # With known intrinsics, E = K2^T F K1
     E = K2.T @ F @ K1
     U, S, Vt = np.linalg.svd(E)
-    # Page88, E = Udiag(1,1,0)V^T
-    # so enforce the singular values to be (m, m, 0).
+    # Singular values of E should be (m, m, 0) ([t]x * R)
     m = (S[0] + S[1]) / 2
     E = U @ np.diag([m, m, 0]) @ Vt
     return E
