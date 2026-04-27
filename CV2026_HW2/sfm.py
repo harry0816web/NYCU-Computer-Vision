@@ -36,6 +36,7 @@ import cv2
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D  # noqa: F401  (registers 3D projection)
 from scipy.spatial import Delaunay
+from scipy.optimize import least_squares
 
 
 # =============================================================================
@@ -193,23 +194,20 @@ def ransac_fundamental(pts1, pts2, threshold=1.0, iters=2000, conf=0.99, seed=0)
 # =============================================================================
 # Step 4: Draw interest points + epipolar lines
 # =============================================================================
-def draw_epipolar(img1, img2, pts1, pts2, F, max_lines=30, seed=0):
-    # Random subsample for visualization
+def draw_epipolar(img1, img2, pts1, pts2, F, seed=0):
+    """Draw the epipolar line for every input correspondence in both images."""
     rng = np.random.default_rng(seed)
-    n = len(pts1)
-    idx = rng.choice(n, size=min(max_lines, n), replace=False)
-
     out1, out2 = img1.copy(), img2.copy()
 
     # Epipolar lines: l2 = F x1 on image 2, l1 = F^T x2 on image 1
     lines2 = cv2.computeCorrespondEpilines(
-        pts1[idx].reshape(-1, 1, 2), 1, F).reshape(-1, 3)
+        pts1.reshape(-1, 1, 2), 1, F).reshape(-1, 3)
     lines1 = cv2.computeCorrespondEpilines(
-        pts2[idx].reshape(-1, 1, 2), 2, F).reshape(-1, 3)
+        pts2.reshape(-1, 1, 2), 2, F).reshape(-1, 3)
 
-    # Draw lines and points with matching colors
+    # Draw lines and points with matching colors (one colour per correspondence)
     w1, w2 = img1.shape[1], img2.shape[1]
-    for (a, b, c), p1, p2, l1 in zip(lines2, pts1[idx], pts2[idx], lines1):
+    for (a, b, c), p1, p2, l1 in zip(lines2, pts1, pts2, lines1):
         color = tuple(int(x) for x in rng.integers(0, 255, 3))
         # Line on image 2 (epiline of point p1).
         y0 = int(-c / (b + 1e-12))
@@ -327,6 +325,73 @@ def select_pose(candidates, K1, K2, pts1, pts2):
 
 
 # =============================================================================
+# Step 6.5: Bundle Adjustment
+#   Jointly refine the cam2 pose (R, t) AND every 3D point so that the sum of
+#   squared reprojection errors in BOTH cameras is minimised. Cam1 stays fixed
+#   at [I | 0] (world origin); R is parametrised as a 3-DOF Rodrigues vector
+#   for unconstrained least-squares (Levenberg-Marquardt via scipy).
+# =============================================================================
+def _reproj_rmse(P, X, pts2d):
+    """Reprojection RMSE in pixels of points X (N,3) under camera P (3,4)."""
+    Xh = np.hstack([X, np.ones((len(X), 1))])
+    proj = (P @ Xh.T).T
+    proj2d = proj[:, :2] / (proj[:, 2:3] + 1e-12)
+    err = np.linalg.norm(proj2d - pts2d, axis=1)
+    return float(np.sqrt(np.mean(err ** 2)))
+
+
+def bundle_adjustment(K1, K2, R_init, t_init, pts3d, in1, in2, max_nfev=500):
+    """Two-view bundle adjustment.
+
+    Parameters being optimised:
+        rvec  (3,)    — Rodrigues vector for cam2 rotation
+        tvec  (3,)    — cam2 translation
+        X     (N, 3)  — 3D point positions
+    Total free parameters: 6 + 3N
+    Residuals (per iteration): 4N (2-D reprojection error in cam1 + cam2).
+
+    Returns refined (R, t, X). Cam1 is held fixed at [I | 0].
+    """
+    N = len(pts3d)
+    if N < 6:
+        # Too few points to constrain the optimisation — return inputs unchanged.
+        return R_init, t_init, pts3d
+
+    # Pack initial state into a flat vector for least_squares.
+    rvec0, _ = cv2.Rodrigues(R_init)
+    x0 = np.concatenate([rvec0.ravel(), t_init.ravel(), pts3d.ravel()])
+
+    P1 = K1 @ np.hstack([np.eye(3), np.zeros((3, 1))])
+
+    def residuals(params):
+        rvec = params[:3]
+        tvec = params[3:6]
+        X = params[6:].reshape(N, 3)
+
+        R, _ = cv2.Rodrigues(rvec)
+        P2 = K2 @ np.hstack([R, tvec.reshape(3, 1)])
+
+        Xh = np.hstack([X, np.ones((N, 1))])
+        p1h = (P1 @ Xh.T).T                    # N×3 (homogeneous img1 coords)
+        p1 = p1h[:, :2] / (p1h[:, 2:3] + 1e-12)
+        p2h = (P2 @ Xh.T).T                    # N×3 (homogeneous img2 coords)
+        p2 = p2h[:, :2] / (p2h[:, 2:3] + 1e-12)
+
+        # Stack residuals: [cam1 errors..., cam2 errors...]
+        return np.concatenate([(p1 - in1).ravel(), (p2 - in2).ravel()])
+
+    result = least_squares(
+        residuals, x0, method="lm", max_nfev=max_nfev,
+        ftol=1e-8, xtol=1e-8, gtol=1e-8)
+
+    rvec_opt = result.x[:3]
+    t_opt = result.x[3:6]
+    X_opt = result.x[6:].reshape(N, 3)
+    R_opt, _ = cv2.Rodrigues(rvec_opt)
+    return R_opt, t_opt, X_opt
+
+
+# =============================================================================
 # Step 7: Textured 3D model (.obj + .mtl)
 #   Python port of the provided obj_main.m / CheckVisible.m.  Delaunay-
 #   triangulate the 2D texture points, emit vertices (v), texture coords (vt),
@@ -369,9 +434,10 @@ def write_textured_obj(pts3d, pts2d_tex, tex_image_path, projection, out_dir,
         f.write("# obj file\n")
         f.write(f"mtllib {basename}.mtl\n\n")
         f.write("usemtl Texture\n")
-        # Vertex block (v). 轉換到 Blender 座標系 (Z向上)
+        # Vertex block (v). Direct port of obj_main.m line 29:
+        #   fprintf(fid, 'v %f %f %f\n', P(i,1), P(i,2), P(i,3));
         for P in pts3d:
-            f.write(f"v {P[0]:.6f} {-P[1]:.6f} {-P[2]:.6f}   \n")
+            f.write(f"v {P[0]:.6f} {P[1]:.6f} {P[2]:.6f}\n")
         f.write("\n\n\n")
         # Texture-coord block (vt). OBJ UV origin is bottom-left, so flip v.
         for uv in pts2d_tex:
@@ -423,12 +489,9 @@ def plot_mesh(points, tri, out_path, title="Delaunay mesh"):
     plt.close(fig)
 
 
-def save_match_image(img1, img2, pts1, pts2, out_path, max_draw=80, seed=0):
-    rng = np.random.default_rng(seed)
-    n = len(pts1)
-    idx = rng.choice(n, min(max_draw, n), replace=False)
-    kp1 = [cv2.KeyPoint(float(p[0]), float(p[1]), 5) for p in pts1[idx]]
-    kp2 = [cv2.KeyPoint(float(p[0]), float(p[1]), 5) for p in pts2[idx]]
+def save_match_image(img1, img2, pts1, pts2, out_path):
+    kp1 = [cv2.KeyPoint(float(p[0]), float(p[1]), 5) for p in pts1]
+    kp2 = [cv2.KeyPoint(float(p[0]), float(p[1]), 5) for p in pts2]
     matches = [cv2.DMatch(i, i, 0) for i in range(len(kp1))]
     out = cv2.drawMatches(img1, kp1, img2, kp2, matches, None,
                           flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS)
@@ -469,7 +532,7 @@ def run(img1_path, img2_path, K1, K2, out_dir, tag):
 
     # ----- Step 3: epipolar-line visualization -----
     print(f"[{tag}] Step 3: epipolar line visualization")
-    ep1, ep2 = draw_epipolar(img1, img2, in1, in2, F, max_lines=30)
+    ep1, ep2 = draw_epipolar(img1, img2, in1, in2, F)
     cv2.imwrite(os.path.join(out_dir, "03_epipolar_img1.png"), ep1)
     cv2.imwrite(os.path.join(out_dir, "03_epipolar_img2.png"), ep2)
 
@@ -490,7 +553,31 @@ def run(img1_path, img2_path, K1, K2, out_dir, tag):
     # as select_pose: (X - C) . R(3,:)^T > 0 for both cameras.
     mask = _in_front(pts3d, np.eye(3), np.zeros(3)) & _in_front(pts3d, R, t)
     pts3d_valid = pts3d[mask]
-    tex_pts = in2[mask]  # use image-2 coords as texture UVs
+    in1_valid = in1[mask]
+    tex_pts = in2[mask]  # use image-2 coords as texture UVs (= cam2 observations)
+
+    # ----- Bundle Adjustment: refine R, t, and 3D points jointly -----
+    print(f"[{tag}] Step 6.5: Bundle Adjustment")
+    rmse_before_c1 = _reproj_rmse(P1, pts3d_valid, in1_valid)
+    rmse_before_c2 = _reproj_rmse(P2, pts3d_valid, tex_pts)
+    print(f"  Reproj RMSE before BA  cam1 / cam2 : "
+          f"{rmse_before_c1:.4f} px / {rmse_before_c2:.4f} px")
+
+    R, t, pts3d_valid = bundle_adjustment(
+        K1, K2, R, t, pts3d_valid, in1_valid, tex_pts)
+    P2 = K2 @ np.hstack([R, t.reshape(3, 1)])  # rebuild with refined pose
+
+    rmse_after_c1 = _reproj_rmse(P1, pts3d_valid, in1_valid)
+    rmse_after_c2 = _reproj_rmse(P2, pts3d_valid, tex_pts)
+    print(f"  Reproj RMSE after  BA  cam1 / cam2 : "
+          f"{rmse_after_c1:.4f} px / {rmse_after_c2:.4f} px")
+    print(f"  Improvement            cam1 / cam2 : "
+          f"{rmse_before_c1/max(rmse_after_c1,1e-12):.2f}x / "
+          f"{rmse_before_c2/max(rmse_after_c2,1e-12):.2f}x")
+
+    # Persist refined pose (overwrites the pre-BA save)
+    np.savetxt(os.path.join(out_dir, "R.txt"), R)
+    np.savetxt(os.path.join(out_dir, "t.txt"), t)
 
     plot_3d(pts3d_valid, os.path.join(out_dir, "06_pointcloud.png"),
             title=f"{tag} 3D point cloud")
