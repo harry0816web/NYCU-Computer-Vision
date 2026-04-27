@@ -369,9 +369,9 @@ def write_textured_obj(pts3d, pts2d_tex, tex_image_path, projection, out_dir,
         f.write("# obj file\n")
         f.write(f"mtllib {basename}.mtl\n\n")
         f.write("usemtl Texture\n")
-        # Vertex block (v).
+        # Vertex block (v). 轉換到 Blender 座標系 (Z向上)
         for P in pts3d:
-            f.write(f"v {P[0]:.6f} {P[1]:.6f} {P[2]:.6f}\n")
+            f.write(f"v {P[0]:.6f} {-P[1]:.6f} {-P[2]:.6f}   \n")
         f.write("\n\n\n")
         # Texture-coord block (vt). OBJ UV origin is bottom-left, so flip v.
         for uv in pts2d_tex:
