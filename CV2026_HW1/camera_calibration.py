@@ -9,7 +9,7 @@ from PIL import Image
 # (8,6) is for the given testing images.
 # If you use the another data (e.g. pictures you take by your smartphone), 
 # you need to set the corresponding numbers.
-corner_x = 7
+corner_x = 10
 corner_y = 7
 objp = np.zeros((corner_x*corner_y,3), np.float32)
 objp[:,:2] = np.mgrid[0:corner_x, 0:corner_y].T.reshape(-1,2)
@@ -19,7 +19,8 @@ objpoints = [] # 3d points in real world space
 imgpoints = [] # 2d points in image plane.
 
 # Make a list of calibration images
-images = glob.glob('data/*.jpg')
+# images = glob.glob('data/*.jpg')
+images = glob.glob('ours-data/*.JPG')
 
 # Step through the list and search for chessboard corners
 print('Start finding chessboard corners...')
@@ -63,13 +64,60 @@ img_size = img[0].shape
 """
 Write your code here
 """
+def compute_homography_svd(pts_src, pts_dst):
+    """
+    Compute homography H (3x3) such that pts_dst ~ H * pts_src
+    using the Direct Linear Transform (DLT) with SVD and isotropic normalization.
+    pts_src: (N, 2) source points (world)
+    pts_dst: (N, 2) destination points (image)
+    """
+    N = pts_src.shape[0]
+
+    # --- isotropic normalization for numerical stability ---
+    def norm_matrix(pts):
+        mean = pts.mean(axis=0)
+        scale = np.sqrt(2) / np.std(pts - mean)
+        T = np.array([
+            [scale, 0,     -scale * mean[0]],
+            [0,     scale, -scale * mean[1]],
+            [0,     0,      1              ]
+        ])
+        return T
+
+    T_src = norm_matrix(pts_src)
+    T_dst = norm_matrix(pts_dst)
+
+    pts_src_h = np.hstack([pts_src, np.ones((N, 1))])  # (N, 3)
+    pts_dst_h = np.hstack([pts_dst, np.ones((N, 1))])
+
+    ps = (T_src @ pts_src_h.T).T  # normalized source
+    pd = (T_dst @ pts_dst_h.T).T  # normalized destination
+
+    # --- build 2N x 9 matrix A ---
+    A = []
+    for i in range(N):
+        X, Y = ps[i, 0], ps[i, 1]
+        u, v = pd[i, 0], pd[i, 1]
+        A.append([ X,  Y,  1,  0,  0,  0, -u*X, -u*Y, -u])
+        A.append([ 0,  0,  0,  X,  Y,  1, -v*X, -v*Y, -v])
+    A = np.array(A)
+
+    # --- solve Ah = 0 via SVD: h = last row of V^T ---
+    _, _, Vt = np.linalg.svd(A)
+    H_norm = Vt[-1].reshape(3, 3)
+
+    # --- denormalize: H = T_dst^{-1} @ H_norm @ T_src ---
+    H = np.linalg.inv(T_dst) @ H_norm @ T_src
+    H = H / H[2, 2]
+    return H
+
 H_list = []
 for i in range(len(objpoints)):
     # ignore the z-axis (2D calibration)
     pts_obj = objpoints[i][:, :2]
     pts_img = imgpoints[i].reshape(-1, 2)
-    # calculate Homography matrix
-    H, _ = cv2.findHomography(pts_obj, pts_img)
+    # calculate Homography matrix via SVD (DLT)
+    H = compute_homography_svd(pts_obj, pts_img)
     H_list.append(H)
 
 # ==========================================
