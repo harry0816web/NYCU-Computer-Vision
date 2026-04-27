@@ -89,9 +89,77 @@ class SfM_Pipeline:
         pts2 = np.float32([kp2[m.trainIdx].pt for m in good])
         return pts1, pts2
 
+    def normalize_points(self, pts):
+        """
+        步驟 1: 座標正規化
+        將點群的質心移至原點，並縮放使其到原點的平均距離為 sqrt(2)
+        """
+        centroid = np.mean(pts, axis=0)
+        shifted_pts = pts - centroid
+        
+        # 計算平均距離
+        mean_dist = np.mean(np.sqrt(np.sum(shifted_pts**2, axis=1)))
+        scale = np.sqrt(2) / mean_dist
+        
+        # 建立變換矩陣 T
+        T = np.array([
+            [scale, 0, -scale * centroid[0]],
+            [0, scale, -scale * centroid[1]],
+            [0, 0, 1]
+        ])
+        
+        # 轉換座標 (增加齊次座標項)
+        pts_h = np.column_stack((pts, np.ones(len(pts))))
+        norm_pts = (T @ pts_h.T).T
+        
+        return norm_pts[:, :2], T
+
+    def fundamental_matrix_8pt(self, p1, p2):
+        """
+        步驟 2 & 4: 手動實作 Normalized 8-Point Algorithm
+        """
+        # A. 正規化
+        n1, T1 = self.normalize_points(p1)
+        n2, T2 = self.normalize_points(p2)
+        
+        # B. 建立約束矩陣 A
+        # 每列為: [u'u, u'v, u', v'u, v'v, v', u, v, 1]
+        u1, v1 = n1[:, 0], n1[:, 1]
+        u2, v2 = n2[:, 0], n2[:, 1]
+        A = np.column_stack([u2*u1, u2*v1, u2, v2*u1, v2*v1, v2, u1, v1, np.ones_like(u1)])
+        
+        # C. 透過 SVD 求解 Af = 0
+        _, _, Vt = np.linalg.svd(A)
+        F = Vt[-1].reshape(3, 3)
+        
+        # D. 強制 Rank-2 限制 (Singularity Constraint)
+        U, S, Vt = np.linalg.svd(F)
+        S[2] = 0
+        F = U @ np.diag(S) @ Vt
+        
+        # E. 反正規化 (Denormalization)
+        F = T2.T @ F @ T1
+        return F / F[2, 2]
+
     def run_step2_fundamental(self, pts1, pts2):
-        F, mask = cv2.findFundamentalMat(pts1, pts2, cv2.FM_RANSAC, 1.0, 0.99)
-        return F, mask.ravel().astype(bool)
+        """
+        整合 RANSAC 與手動 8 點演算法
+        """
+        # 步驟 3: 使用 OpenCV + RANSAC 取得 Inlier Mask
+        F_cv2, mask = cv2.findFundamentalMat(pts1, pts2, cv2.FM_RANSAC, 1.0, 0.99)
+        inlier_mask = mask.ravel().astype(bool)
+        
+        # 步驟 4: 僅針對 Inliers 重新執行我們的手動 8 點演算法
+        final_F = self.fundamental_matrix_8pt(pts1[inlier_mask], pts2[inlier_mask])
+        
+        # 步驟 5: 驗證誤差 (Epipolar Error: x'T * F * x)
+        # 理想狀態下應接近 0
+        p1_h = np.column_stack((pts1[inlier_mask], np.ones(np.sum(inlier_mask))))
+        p2_h = np.column_stack((pts2[inlier_mask], np.ones(np.sum(inlier_mask))))
+        errors = np.abs(np.sum((p2_h @ final_F) * p1_h, axis=1))
+        print(f"平均極線誤差 (Epipolar Error): {np.mean(errors):.6e}")
+        
+        return final_F, inlier_mask
 
     def run_step4_essential(self, F, K1, K2):
         E = K2.T @ F @ K1
